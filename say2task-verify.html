@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>say2task 手机端设备验证</title>
+<style>
+  body { font-family: -apple-system, sans-serif; margin: 16px; line-height: 1.5; }
+  h1 { font-size: 20px; } h2 { font-size: 16px; margin-top: 24px; }
+  button { font-size: 16px; padding: 10px 16px; margin: 4px 4px 4px 0; }
+  input { font-size: 16px; padding: 8px; width: 90%; margin: 4px 0; }
+  pre { background: #f2f2f2; padding: 10px; white-space: pre-wrap; word-break: break-all; font-size: 13px; }
+  .ok { color: #0a7d00; } .bad { color: #c00000; }
+</style>
+</head>
+<body>
+<h1>say2task 手机端设备验证</h1>
+<p>验证项（SPEC-mobile 第 11 节）：①三家 Provider 浏览器真实 POST 直连；②存储持久化与 IndexedDB；③运行环境（Safari 标签页 / 主屏幕独立应用）。Key 只在本页内存使用，不上传、不保存。</p>
+
+<h2>环境</h2>
+<pre id="env">检测中…</pre>
+
+<h2>存储</h2>
+<button onclick="testStorage()">测存储持久化 + IndexedDB</button>
+<pre id="storage">未测</pre>
+
+<h2>Provider 直连（真实 POST）</h2>
+<p>填入对应 Provider 的 API Key（可只测 DeepSeek 一家），点测试。请求内容为一条最小消息，费用可忽略。</p>
+<input id="key" type="password" placeholder="API Key（只在本页内存，不保存）" autocomplete="off">
+<br>
+<button onclick="testProvider('deepseek')">测 DeepSeek</button>
+<button onclick="testProvider('openai')">测 OpenAI</button>
+<button onclick="testProvider('openrouter')">测 OpenRouter</button>
+<pre id="provider">未测</pre>
+
+<h2>结果汇总（复制发回）</h2>
+<button onclick="copySummary()">复制汇总文本</button>
+<pre id="summary">完成上面测试后点复制</pre>
+
+<script>
+const results = {};
+function setText(id, text) { document.getElementById(id).textContent = text; }
+
+// 环境检测
+(function () {
+  const standalone = window.navigator.standalone === true ||
+    window.matchMedia('(display-mode: standalone)').matches;
+  const lines = [
+    'UserAgent: ' + navigator.userAgent,
+    '运行模式: ' + (standalone ? '主屏幕独立应用 (standalone)' : '浏览器标签页'),
+    '安全上下文 (isSecureContext): ' + window.isSecureContext,
+    'Service Worker 支持: ' + ('serviceWorker' in navigator),
+    'IndexedDB 支持: ' + ('indexedDB' in window),
+    'navigator.share 支持: ' + ('share' in navigator),
+  ];
+  results.env = lines.join('\n');
+  setText('env', results.env);
+})();
+
+async function testStorage() {
+  const lines = [];
+  try {
+    if (navigator.storage && navigator.storage.persisted) {
+      lines.push('persisted() 初始: ' + await navigator.storage.persisted());
+      const granted = await navigator.storage.persist();
+      lines.push('persist() 申请结果: ' + granted);
+      lines.push('persisted() 申请后: ' + await navigator.storage.persisted());
+    } else {
+      lines.push('navigator.storage 不可用');
+    }
+    if (navigator.storage && navigator.storage.estimate) {
+      const est = await navigator.storage.estimate();
+      lines.push('配额估算: usage=' + est.usage + ' quota=' + est.quota);
+    }
+  } catch (e) { lines.push('storage 异常: ' + e.message); }
+  try {
+    await new Promise((resolve, reject) => {
+      const req = indexedDB.open('say2task-verify', 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('kv');
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction('kv', 'readwrite');
+        tx.objectStore('kv').put('hello-' + Date.now(), 'probe');
+        tx.oncomplete = () => {
+          const tx2 = db.transaction('kv', 'readonly');
+          const get = tx2.objectStore('kv').get('probe');
+          get.onsuccess = () => { lines.push('IndexedDB 写入/读回: ' + get.result); db.close(); resolve(); };
+          get.onerror = () => reject(get.error);
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+    });
+  } catch (e) { lines.push('IndexedDB 异常: ' + e.message); }
+  results.storage = lines.join('\n');
+  setText('storage', results.storage);
+}
+
+const PROVIDERS = {
+  deepseek: { url: 'https://api.deepseek.com/chat/completions', model: 'deepseek-flash' },
+  openai: { url: 'https://api.openai.com/v1/chat/completions', model: 'gpt-4o-mini' },
+  openrouter: { url: 'https://openrouter.ai/api/v1/chat/completions', model: 'openai/gpt-4o-mini' },
+};
+
+async function testProvider(name) {
+  const key = document.getElementById('key').value.trim();
+  if (!key) { setText('provider', '先填 API Key'); return; }
+  const p = PROVIDERS[name];
+  setText('provider', '请求中… ' + name);
+  const t0 = Date.now();
+  try {
+    const resp = await fetch(p.url, {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: p.model, messages: [{ role: 'user', content: '回复 ok 两个字母' }], max_tokens: 8 }),
+    });
+    const ms = Date.now() - t0;
+    const body = await resp.text();
+    let snippet = body.slice(0, 200);
+    const line = name + ': HTTP ' + resp.status + '，耗时 ' + ms + 'ms，响应可读=' + (body.length > 0) + '\n' + snippet;
+    results[name] = line;
+    setText('provider', line);
+  } catch (e) {
+    const line = name + ': fetch 异常（多为 CORS/网络）: ' + e.message;
+    results[name] = line;
+    setText('provider', line);
+  }
+}
+
+function copySummary() {
+  const text = ['【say2task 设备验证结果】', results.env || '', '---存储---', results.storage || '未测',
+    '---Provider---', results.deepseek || 'deepseek 未测', results.openai || 'openai 未测', results.openrouter || 'openrouter 未测'].join('\n');
+  setText('summary', text);
+  if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {});
+}
+</script>
+</body>
+</html>
